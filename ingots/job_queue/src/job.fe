@@ -1,0 +1,38 @@
+// Bit packing for `Job` so it round-trips through a single 256-bit storage word.
+//
+//   bits 0..160:    creator   (Address — 160 bits)
+//   bits 160..192:  priority  (u32 —  32 bits)
+//   bits 192..256:  deadline  (u64 —  64 bits)
+
+use std::evm::Address
+use std::evm::word::WordRepr
+use ingot::Job
+
+impl Default for Job {
+    fn default() -> Self {
+        Job {
+            creator: Address::default(),
+            priority: 0,
+            deadline: 0,
+        }
+    }
+}
+
+impl WordRepr for Job {
+    fn from_word(_ word: u256) -> Self {
+        let mask160: u256 = (1 << 160) - 1
+        let mask32: u256 = 0xFFFFFFFF
+        Job {
+            creator: Address { inner: word & mask160 },
+            priority: ((word >> 160) & mask32).downcast_truncate(),
+            deadline: (word >> 192).downcast_truncate(),
+        }
+    }
+
+    fn to_word(own self) -> u256 {
+        let creator_w: u256 = self.creator.inner
+        let priority_w: u256 = self.priority as u256
+        let deadline_w: u256 = self.deadline as u256
+        creator_w | (priority_w << 160) | (deadline_w << 192)
+    }
+}

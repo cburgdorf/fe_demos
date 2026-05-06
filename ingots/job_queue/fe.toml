@@ -1,0 +1,6 @@
+[ingot]
+name = "job_queue"
+version = "0.1.0"
+
+[dependencies]
+double_ended_queue = { source = "https://github.com/cburgdorf/DoubleEndedQueue", rev = "ecb64058689eab89664772f11f9a9a91aeb28ef6", name = "double_ended_queue", version = "0.1.0" }

@@ -1,0 +1,229 @@
+// Demo: a job queue contract using a generic `Deque<Job>` from the
+// `double_ended_queue` ingot.
+//
+// Compare with OpenZeppelin's Solidity counterpart, which only exposes
+// `Bytes32Deque` and forces every caller to manually encode/decode their own
+// types:
+//
+//   https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/utils/structs/DoubleEndedQueue.sol
+//
+// What this demo shows:
+//   1. Pulling a generic library via a git dependency in fe.toml.
+//   2. Using `Deque<T>` with a custom 3-field packed struct (Job).
+//   3. Using `Deque<T>` with a primitive type (u256) in the same contract,
+//      next to the struct deque — both typed, no `bytes32` casts at any
+//      callsite.
+
+use std::abi::sol
+use std::evm::{Evm, Address, Call, assert_msg}
+use std::evm::word::WordRepr
+use double_ended_queue::Deque
+
+// `Job` is a packed 256-bit struct — see `src/job.fe` for the bit layout
+// and the `Default` / `WordRepr` impls that make it usable as a `Deque<T>` value.
+
+pub struct Job {
+    pub creator: Address,
+    pub priority: u32,
+    pub deadline: u64,
+}
+
+// ----------------------------------------------------------------------------
+// JobQueue contract.
+//
+// `jobs` is a Deque<Job> — workers pop_front to process FIFO; urgent
+// submissions push_front to jump the queue.
+// `audit_log` is a Deque<u256> living next to it, demonstrating that both
+// typed deques coexist without any bytes32 casts.
+// ----------------------------------------------------------------------------
+
+msg JobQueueMsg {
+    #[selector = sol("enqueue(uint32,uint64)")]
+    Enqueue { priority: u32, deadline: u64 },
+
+    #[selector = sol("prioritize(uint32,uint64)")]
+    Prioritize { priority: u32, deadline: u64 },
+
+    #[selector = sol("next()")]
+    Next -> (Address, u32, u64),
+
+    #[selector = sol("cancelLast()")]
+    CancelLast -> (Address, u32, u64),
+
+    #[selector = sol("peek()")]
+    Peek -> (Address, u32, u64),
+
+    #[selector = sol("len()")]
+    Len -> u256,
+
+    #[selector = sol("logEvent(uint256)")]
+    LogEvent { event_id: u256 },
+
+    #[selector = sol("popLog()")]
+    PopLog -> u256,
+
+    #[selector = sol("logLen()")]
+    LogLen -> u256,
+}
+
+struct Store {
+    jobs: Deque<Job>,
+    audit_log: Deque<u256>,
+}
+
+pub contract JobQueue {
+    mut store: Store
+
+    init() uses (mut store) {}
+
+    recv JobQueueMsg {
+        Enqueue { priority, deadline } uses (mut store, ctx: Ctx) {
+            store.jobs.push_back(Job {
+                creator: ctx.caller(),
+                priority: priority,
+                deadline: deadline,
+            })
+        }
+
+        Prioritize { priority, deadline } uses (mut store, ctx: Ctx) {
+            store.jobs.push_front(Job {
+                creator: ctx.caller(),
+                priority: priority,
+                deadline: deadline,
+            })
+        }
+
+        Next -> (Address, u32, u64) uses (mut store) {
+            let job = store.jobs.pop_front()
+            (job.creator, job.priority, job.deadline)
+        }
+
+        CancelLast -> (Address, u32, u64) uses (mut store) {
+            let job = store.jobs.pop_back()
+            (job.creator, job.priority, job.deadline)
+        }
+
+        Peek -> (Address, u32, u64) uses (store) {
+            let job = store.jobs.front()
+            (job.creator, job.priority, job.deadline)
+        }
+
+        Len -> u256 uses (store) {
+            store.jobs.length()
+        }
+
+        LogEvent { event_id } uses (mut store) {
+            store.audit_log.push_back(event_id)
+        }
+
+        PopLog -> u256 uses (mut store) {
+            store.audit_log.pop_front()
+        }
+
+        LogLen -> u256 uses (store) {
+            store.audit_log.length()
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+const GAS: u256 = 2000000
+
+fn deploy() -> Address uses (evm: mut Evm) {
+    let addr = evm.create2<JobQueue>(value: 0, args: (), salt: 0)
+    assert_msg(addr.inner != 0, "JobQueue deployment returned zero address")
+    addr
+}
+
+#[test]
+fn test_pack_unpack_roundtrip() {
+    let original = Job {
+        creator: Address { inner: 0xdeadbeef },
+        priority: 7,
+        deadline: 12345,
+    }
+    let word = original.to_word()
+    let restored = Job::from_word(word)
+    assert_msg(restored.creator.inner == 0xdeadbeef, "creator did not survive pack/unpack")
+    assert_msg(restored.priority == 7, "priority did not survive pack/unpack")
+    assert_msg(restored.deadline == 12345, "deadline did not survive pack/unpack")
+}
+
+#[test]
+fn test_enqueue_and_drain_fifo() uses (evm: mut Evm) {
+    let c = deploy()
+
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue { priority: 1, deadline: 100 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue { priority: 2, deadline: 200 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue { priority: 3, deadline: 300 })
+
+    let len: u256 = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Len {})
+    assert_msg(len == 3, "expected 3 jobs after three enqueues")
+
+    let (_, p, d): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Next {})
+    assert_msg(p == 1, "first dequeued job should have priority 1")
+    assert_msg(d == 100, "first dequeued job should have deadline 100")
+
+    let (_, p, d): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Next {})
+    assert_msg(p == 2, "second dequeued job should have priority 2")
+    assert_msg(d == 200, "second dequeued job should have deadline 200")
+
+    let (_, p, d): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Next {})
+    assert_msg(p == 3, "third dequeued job should have priority 3")
+    assert_msg(d == 300, "third dequeued job should have deadline 300")
+}
+
+#[test]
+fn test_prioritize_jumps_the_queue() uses (evm: mut Evm) {
+    let c = deploy()
+
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue   { priority: 1, deadline: 100 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue   { priority: 2, deadline: 200 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Prioritize { priority: 9, deadline: 999 })
+
+    // Urgent job should now be at the front.
+    let (_, p, _): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Peek {})
+    assert_msg(p == 9, "peek did not return the prioritized job")
+
+    let (_, p, _): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Next {})
+    assert_msg(p == 9, "first pop_front should yield the prioritized job")
+
+    let (_, p, _): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Next {})
+    assert_msg(p == 1, "second pop_front should yield the original first job")
+}
+
+#[test]
+fn test_cancel_last_pops_back() uses (evm: mut Evm) {
+    let c = deploy()
+
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue { priority: 1, deadline: 100 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue { priority: 2, deadline: 200 })
+
+    let (_, p, _): (Address, u32, u64) = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::CancelLast {})
+    assert_msg(p == 2, "cancelLast should pop the most-recently enqueued job")
+
+    let len: u256 = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Len {})
+    assert_msg(len == 1, "queue length should be 1 after one cancel")
+}
+
+#[test]
+fn test_struct_and_primitive_deques_coexist() uses (evm: mut Evm) {
+    // The whole point: Deque<Job> and Deque<u256> live side by side in one
+    // contract storage, with no bytes32 casts at any callsite.
+    let c = deploy()
+
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Enqueue  { priority: 5, deadline: 500 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::LogEvent { event_id: 42 })
+    evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::LogEvent { event_id: 43 })
+
+    let job_len: u256 = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::Len {})
+    let log_len: u256 = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::LogLen {})
+    assert_msg(job_len == 1, "Deque<Job> length should be 1")
+    assert_msg(log_len == 2, "Deque<u256> length should be 2 — sharing storage with Deque<Job> must not collide")
+
+    let evt: u256 = evm.call(addr: c, gas: GAS, value: 0, message: JobQueueMsg::PopLog {})
+    assert_msg(evt == 42, "first popped event should be 42")
+}

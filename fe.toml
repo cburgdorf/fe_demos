@@ -1,0 +1,4 @@
+[workspace]
+name = "fe_demos"
+version = "0.1.0"
+members = ["ingots/*"]
